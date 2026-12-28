@@ -1,0 +1,8 @@
+{
+  "name": "LBF Copy",
+  "exe": "lbfcopy",
+  "package": "lbf-copy",
+  "shellextPackage": "",
+  "shellextDll": "",
+  "wingetId": "LBF-Tools.Copy"
+}
