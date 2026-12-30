@@ -7,6 +7,8 @@
 //!   lbfcopy move <source>… <folder>
 #![windows_subsystem = "windows"]
 
+#[cfg(test)]
+mod check;
 mod engine;
 mod gui;
 
@@ -15,6 +17,12 @@ use lbf_core::{AppPaths, CommonSettings, ToolInfo, settings as cfg, single_insta
 pub const TOOL: ToolInfo = ToolInfo { id: "copy", name: "LBF Copy", version: env!("CARGO_PKG_VERSION") };
 pub const WINDOW_CLASS: &str = "LBF.Copy.Main";
 const FTL: &[(&str, &str)] = &[("en", include_str!("../i18n/en/lbfcopy.ftl")), ("fa", include_str!("../i18n/fa/lbfcopy.ftl"))];
+
+/// Explorer calls `paste "C:\"` at the top of a drive, which arrives as `C:"`.
+fn full_path(a: &str) -> String {
+    let a = a.strip_suffix('"').map_or_else(|| a.to_string(), |s| format!(r"{s}\"));
+    std::path::absolute(&a).map(|p| p.display().to_string()).unwrap_or(a)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,16 +39,7 @@ fn main() {
     lbf_i18n::init(FTL, common.language.as_deref());
     lbf_core::crash::install(TOOL, &paths);
     // Resolve relative paths here: the primary instance may have another working directory.
-    let args: Vec<String> = args
-        .into_iter()
-        .map(|a| {
-            if matches!(a.as_str(), "paste" | "copy" | "move" | "copyto" | "moveto") || a.starts_with("--") {
-                a
-            } else {
-                std::path::absolute(&a).map(|p| p.display().to_string()).unwrap_or(a)
-            }
-        })
-        .collect();
+    let args: Vec<String> = args.into_iter().enumerate().map(|(i, a)| if i == 0 { a } else { full_path(&a) }).collect();
     let instance = single_instance::SingleInstance::acquire(TOOL.id);
     if !instance.is_primary() {
         single_instance::forward_to_primary(WINDOW_CLASS, &args);
@@ -49,4 +48,11 @@ fn main() {
     let _com = lbf_win::com::ComGuard::sta();
     lbf_ui::init(common.theme);
     gui::run(paths, args);
+}
+
+#[cfg(test)]
+#[test]
+fn a_drive_from_explorer() {
+    assert_eq!(full_path("C:\""), r"C:\");
+    assert_eq!(full_path(r"C:\a b\c.txt"), r"C:\a b\c.txt");
 }

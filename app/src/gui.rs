@@ -2,7 +2,7 @@
 //! Queue window. One worker thread runs jobs in order; the UI polls shared progress.
 
 use crate::WINDOW_CLASS;
-use crate::engine::{self, Conflict, JobSpec, Op, Progress, Report};
+use crate::engine::{self, Conflict, Event, Finished, JobSpec, Op, Problem, Progress, Report};
 use lbf_core::{AppPaths, settings as cfg};
 use lbf_i18n::{Arg, format_size, num, tr, tr_args};
 use lbf_ui::dialogs::{self, Icon};
@@ -14,14 +14,14 @@ use lbf_ui::window::{self, WindowSpec};
 use lbf_ui::{Ctl, Flow, Handler, ListView, NMHDR, UiHandle, Win};
 use lbf_win::registry::{HKEY_CURRENT_USER, RegKey};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::UI::Controls::{LVN_ITEMCHANGED, NM_CUSTOMDRAW};
 
 const ID_ADD_FILES: u16 = 100;
@@ -40,6 +40,8 @@ const ID_ERRORS: u16 = 112;
 const ID_INTEGRATE: u16 = 113;
 
 const MSG_DONE: u32 = lbf_ui::WM_TOOL + 1;
+/// More problems than this are only counted in the list.
+const MAX_PROBLEMS: usize = 500;
 const TIMER_POLL: usize = 1;
 const TIMER_BATCH: usize = 2;
 const COPYTO_FILES: &str = r"Software\Classes\*\shell\LBFCopy.CopyTo";
@@ -86,6 +88,13 @@ struct Job {
     report: Option<Report>,
 }
 
+impl Job {
+    /// Finished with problems, or cancelled: what is left can be tried again.
+    fn can_retry(&self) -> bool {
+        self.state == State::Done && self.report.as_ref().is_some_and(|r| r.cancelled || !r.errors.is_empty())
+    }
+}
+
 struct Ui {
     add_files: Ctl,
     add_folder: Ctl,
@@ -103,8 +112,8 @@ struct Ui {
     integrate: Ctl,
 }
 
-/// (job id, spec, shared progress, already-finished sources, journal file)
-type WorkItem = (u64, JobSpec, Arc<Progress>, HashSet<PathBuf>, PathBuf);
+/// (job id, spec, shared progress, already-finished sources, folder of the journals)
+type WorkItem = (u64, JobSpec, Arc<Progress>, Finished, PathBuf);
 
 struct App {
     paths: AppPaths,
@@ -112,6 +121,8 @@ struct App {
     jobs: Vec<Job>,
     next_id: u64,
     worker: Option<Sender<WorkItem>>,
+    /// The worker is in the middle of a job.
+    busy: Arc<AtomicBool>,
     ui: Option<Ui>,
     speed: (Instant, u64, f64),
     start_args: Vec<String>,
@@ -128,6 +139,7 @@ pub fn run(paths: AppPaths, args: Vec<String>) {
         jobs: vec![],
         next_id: 1,
         worker: None,
+        busy: Arc::default(),
         ui: None,
         speed: (Instant::now(), 0, 0.0),
         start_args: args,
@@ -151,8 +163,64 @@ pub fn run(paths: AppPaths, args: Vec<String>) {
     }
 }
 
+/// "4:05" or "1:04:05".
+fn clock(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
 fn journal_dir(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("jobs")
+}
+
+/// Reads a journal: finished sources, and the files that may have been unfinished when it stopped.
+fn read_journal(file: &Path) -> (Finished, Vec<PathBuf>) {
+    let text = std::fs::read(file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut done = Finished::new();
+    let mut partials = Vec::new();
+    for l in text.lines().filter(|l| !l.is_empty()) {
+        match (l.strip_prefix('*'), l.split_once('\t')) {
+            (Some(p), _) => partials.push(PathBuf::from(p)),
+            (None, Some((src, dst))) => drop(done.insert(src.into(), Some(dst.into()))),
+            (None, None) => drop(done.insert(l.into(), None)),
+        }
+    }
+    partials.drain(..partials.len().saturating_sub(engine::GROUP));
+    (done, partials)
+}
+
+/// Forgets a job, together with the unfinished files it may have left behind.
+fn remove_journal(dir: &Path, id: u64) {
+    let done = dir.join(format!("{id}.done"));
+    for p in read_journal(&done).1.iter().filter(|p| p.extension().is_some_and(|e| e == engine::PARTIAL_EXT)) {
+        let _ = std::fs::remove_file(engine::verbatim(p));
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{id}.toml")));
+    let _ = std::fs::remove_file(done);
+}
+
+fn problem_text(p: &Problem) -> String {
+    match p {
+        Problem::NotFound => tr("problem-not-found"),
+        Problem::InsideItself => tr("problem-inside"),
+        Problem::LinkNotFollowed => tr("problem-link"),
+        Problem::NotAFolder => tr("problem-not-a-folder"),
+        Problem::FolderInTheWay => tr("problem-folder-in-the-way"),
+        Problem::Differs => tr("problem-differs"),
+        Problem::Changed => tr("problem-changed"),
+        Problem::SourceLeft(e) => format!("{} {e}", tr("problem-source-left")),
+        Problem::DiskFull => tr("problem-full"),
+        Problem::DestGone => tr("problem-dest-gone"),
+        Problem::SourceGone => tr("problem-source-gone"),
+        Problem::Cancelled => tr("state-cancelled"),
+        Problem::Os(e) if e.is_empty() => tr("problem-unknown"),
+        Problem::Os(e) => e.clone(),
+    }
+}
+
+/// For plurals: `n` chooses the form, `count` is what is shown.
+fn counted(n: u64) -> [(&'static str, Arg); 2] {
+    [("n", Arg::from(n as usize)), ("count", Arg::Str(lbf_i18n::count(n)))]
 }
 
 fn conflict_label(c: Conflict) -> String {
@@ -188,6 +256,10 @@ fn set_integration(on: bool) {
             if let Ok(k) = RegKey::create(HKEY_CURRENT_USER, key) {
                 let _ = k.set_string("MUIVerb", &tr(label));
                 let _ = k.set_string("Icon", &format!("\"{exe}\",0"));
+                if cmd != "paste" {
+                    // Without this the entry disappears when more than 15 items are selected.
+                    let _ = k.set_string("MultiSelectModel", "Player");
+                }
             }
             if let Ok(k) = RegKey::create(HKEY_CURRENT_USER, &format!(r"{key}\command")) {
                 let _ = k.set_string("", &format!("\"{exe}\" {cmd} \"{arg}\""));
@@ -206,14 +278,29 @@ impl App {
     fn start_worker(&mut self, w: Win) {
         let (tx, rx) = channel::<WorkItem>();
         let ui: UiHandle = w.handle();
+        let busy = Arc::clone(&self.busy);
         std::thread::spawn(move || {
-            for (id, spec, progress, already, journal) in rx {
-                let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&journal).ok();
-                let report = engine::run(&spec, &progress, &already, &mut |p| {
+            for (id, spec, progress, already, dir) in rx {
+                // SAFETY: plain call; a long copy should not end because the computer goes to sleep.
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+                let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{id}.done"))).ok();
+                let report = engine::run(&spec, &progress, &already, &mut |e| {
                     if let Some(f) = log.as_mut() {
-                        let _ = writeln!(f, "{}", p.display());
+                        let line = match e {
+                            Event::Partial(p) => format!("*{}\n", p.display()),
+                            Event::Done(s, Some(d)) => format!("{}\t{}\n", s.display(), d.display()),
+                            Event::Done(s, None) => format!("{}\n", s.display()),
+                        };
+                        let _ = f.write_all(line.as_bytes());
                     }
                 });
+                drop(log);
+                if !report.cancelled && report.errors.is_empty() {
+                    remove_journal(&dir, id);
+                }
+                // SAFETY: as above.
+                unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                busy.store(false, Ordering::Release);
                 ui.post(MSG_DONE, (id, report));
             }
         });
@@ -226,10 +313,8 @@ impl App {
         let _ = cfg::save(&dir.join(format!("{}.toml", job.id)), &job.spec);
     }
 
-    fn remove_journal(&self, id: u64) {
-        let dir = journal_dir(&self.paths);
-        let _ = std::fs::remove_file(dir.join(format!("{id}.toml")));
-        let _ = std::fs::remove_file(dir.join(format!("{id}.done")));
+    fn forget(&self, id: u64) {
+        remove_journal(&journal_dir(&self.paths), id);
     }
 
     fn add_job(&mut self, w: Win, op: Op, sources: Vec<PathBuf>, dest: PathBuf) {
@@ -251,14 +336,15 @@ impl App {
             return;
         }
         let Some(i) = self.jobs.iter().position(|j| j.state == State::Queued) else { return };
-        let journal = journal_dir(&self.paths).join(format!("{}.done", self.jobs[i].id));
-        let already: HashSet<PathBuf> = std::fs::read_to_string(&journal).map(|s| s.lines().map(PathBuf::from).collect()).unwrap_or_default();
+        let dir = journal_dir(&self.paths);
+        let (already, _) = read_journal(&dir.join(format!("{}.done", self.jobs[i].id)));
         let j = &mut self.jobs[i];
         j.state = State::Running;
         j.progress = Arc::new(Progress::default());
         self.speed = (Instant::now(), 0, 0.0);
         if let Some(tx) = &self.worker {
-            let _ = tx.send((j.id, j.spec.clone(), Arc::clone(&j.progress), already, journal));
+            self.busy.store(true, Ordering::Release);
+            let _ = tx.send((j.id, j.spec.clone(), Arc::clone(&j.progress), already, dir));
         }
         w.set_timer(TIMER_POLL, 250);
     }
@@ -270,21 +356,35 @@ impl App {
             State::Running => {
                 let (d, t) = (j.progress.done_bytes.load(Ordering::Relaxed), j.progress.total_bytes.load(Ordering::Relaxed).max(1));
                 let pct = (d as f64 * 100.0 / t as f64).min(100.0);
-                let key = if j.progress.paused.load(Ordering::Relaxed) == 1 { "state-paused" } else { "state-running" };
+                let key = match () {
+                    _ if j.progress.paused.load(Ordering::Relaxed) == 1 => "state-paused",
+                    _ if j.progress.counting.load(Ordering::Relaxed) => {
+                        return (tr_args("state-counting", &counted(j.progress.total_files.load(Ordering::Relaxed))), None);
+                    }
+                    _ if j.spec.op == Op::Move => "state-moving",
+                    _ => "state-running",
+                };
                 (tr_args(key, &[("percent", Arg::Str(num(format!("{pct:.0}"))))]), None)
             }
             State::Done => {
                 let r = j.report.clone().unwrap_or_default();
                 if r.cancelled {
                     (tr("state-cancelled"), Some(TextColor::Bad))
-                } else if !r.errors.is_empty() {
-                    (tr_args("state-errors", &[("count", Arg::Str(num(r.errors.len())))]), Some(TextColor::Bad))
+                } else if !r.errors.is_empty() && r.copied + r.skipped == 0 {
+                    (tr_args("state-errors", &counted(r.errors.len() as u64)), Some(TextColor::Bad))
                 } else {
-                    let mut s = tr_args("state-done", &[("copied", Arg::Str(num(r.copied))), ("skipped", Arg::Str(num(r.skipped)))]);
+                    let mut s = tr_args(
+                        if j.spec.op == Op::Move { "state-done-move" } else { "state-done" },
+                        &[("copied", Arg::Str(lbf_i18n::count(r.copied))), ("skipped", Arg::Str(lbf_i18n::count(r.skipped)))],
+                    );
                     if r.verified > 0 {
-                        s = format!("{s} · {}", tr_args("state-verified", &[("count", Arg::Str(num(r.verified)))]));
+                        s = format!("{s} · {}", tr_args("state-verified", &counted(r.verified)));
                     }
-                    (s, Some(TextColor::Ok))
+                    if r.errors.is_empty() {
+                        (s, Some(TextColor::Ok))
+                    } else {
+                        (format!("{} · {s}", tr_args("state-errors", &counted(r.errors.len() as u64))), Some(TextColor::Bad))
+                    }
                 }
             }
         }
@@ -296,8 +396,8 @@ impl App {
         ui.jobs.clear();
         for j in &self.jobs {
             let what = match j.spec.sources.as_slice() {
-                [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-                many => tr_args("n-items", &[("count", Arg::Str(num(many.len())))]),
+                [one] => one.file_name().map_or_else(|| one.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                many => tr_args("n-items", &counted(many.len() as u64)),
             };
             let op = tr(if j.spec.op == Op::Copy { "op-copy" } else { "op-move" });
             let (status, color) = Self::status_text(j);
@@ -310,20 +410,36 @@ impl App {
             ui.jobs.select_only(s);
         }
         self.refresh_errors();
-        let running = self.jobs.iter().find(|j| j.state == State::Running);
-        ui.pause.enable(running.is_some());
-        ui.cancel.enable(running.is_some() || self.selected_job().is_some_and(|j| matches!(j.state, State::Queued | State::Interrupted)));
-        let resumable = self.selected_job().is_some_and(|j| j.state == State::Interrupted);
-        ui.cancel.set_text(&tr(if resumable { "discard" } else { "cancel-job" }));
-        let paused = running.is_some_and(|j| j.progress.paused.load(Ordering::Relaxed) == 1);
-        ui.pause.set_text(&tr(if resumable || paused { "resume" } else { "pause" }));
-        ui.pause.enable(running.is_some() || resumable);
-        if running.is_none() {
+        self.update_buttons();
+        if !self.jobs.iter().any(|j| j.state == State::Running) {
             ui.bar.set_progress(if self.jobs.iter().any(|j| j.state == State::Done) { 1000 } else { 0 });
             ui.current.set_text(&if self.jobs.is_empty() { tr("empty-hint") } else { String::new() });
             ui.speed.set_text("");
         }
         let _ = w;
+    }
+
+    /// The job the buttons are about: the selected one, or the running one when nothing (or a finished job) is selected.
+    fn button_job(&self) -> Option<usize> {
+        let selected = self.ui.as_ref()?.jobs.selected().first().map(|i| *i as usize);
+        let waits = |j: &Job| matches!(j.state, State::Queued | State::Interrupted) || j.can_retry();
+        selected.filter(|i| self.jobs.get(*i).is_some_and(waits)).or_else(|| self.jobs.iter().position(|j| j.state == State::Running))
+    }
+
+    fn update_buttons(&self) {
+        let ui = self.ui();
+        let job = self.button_job().map(|i| &self.jobs[i]);
+        let paused = job.is_some_and(|j| j.state == State::Running && j.progress.paused.load(Ordering::Relaxed) == 1);
+        let (left, right) = match job.map(|j| j.state) {
+            Some(State::Interrupted) => ("resume", "discard"),
+            Some(State::Done) => ("try-again", "cancel-job"),
+            _ if paused => ("resume", "cancel-job"),
+            _ => ("pause", "cancel-job"),
+        };
+        ui.pause.set_text(&tr(left));
+        ui.pause.enable(job.is_some_and(|j| j.state != State::Queued));
+        ui.cancel.set_text(&tr(right));
+        ui.cancel.enable(job.is_some_and(|j| j.state != State::Done));
     }
 
     fn selected_job(&self) -> Option<&Job> {
@@ -335,9 +451,17 @@ impl App {
         ui.errors.clear();
         let job = self.selected_job().or_else(|| self.jobs.iter().rev().find(|j| j.report.as_ref().is_some_and(|r| !r.errors.is_empty())));
         if let Some(r) = job.and_then(|j| j.report.as_ref()) {
-            for (p, e) in &r.errors {
-                let row = ui.errors.push_row(&[&lbf_i18n::ltr(&p.display().to_string()), e]);
+            for (p, e) in r.errors.iter().take(MAX_PROBLEMS) {
+                let p = engine::plain(p);
+                let (name, folder) = match (p.file_name(), p.parent()) {
+                    (Some(n), Some(d)) => (n.to_string_lossy().into_owned(), d.display().to_string()),
+                    _ => (p.display().to_string(), String::new()),
+                };
+                let row = ui.errors.push_row(&[&lbf_i18n::ltr(&name), &problem_text(e), &lbf_i18n::ltr(&folder)]);
                 ui.errors.set_row_color(row, TextColor::Bad);
+            }
+            if r.errors.len() > MAX_PROBLEMS {
+                ui.errors.push_row(&[&tr_args("more-problems", &counted((r.errors.len() - MAX_PROBLEMS) as u64)), "", ""]);
             }
         }
     }
@@ -348,7 +472,10 @@ impl App {
             return;
         };
         let p = &j.progress;
-        let (done, total) = (p.done_bytes.load(Ordering::Relaxed), p.total_bytes.load(Ordering::Relaxed));
+        // Copying and comparing both count, but people want to see the size of their files.
+        let weight = j.spec.weight();
+        let (done, total) = (p.done_bytes.load(Ordering::Relaxed) / weight, p.total_bytes.load(Ordering::Relaxed) / weight);
+        let paused = p.paused.load(Ordering::Relaxed) == 1;
         let (files, tfiles) = (p.done_files.load(Ordering::Relaxed), p.total_files.load(Ordering::Relaxed));
         // Smoothed speed.
         let dt = self.speed.0.elapsed().as_secs_f64();
@@ -365,14 +492,14 @@ impl App {
             &[
                 ("done", Arg::from(format_size(done))),
                 ("total", Arg::from(format_size(total))),
-                ("files", Arg::Str(num(files))),
-                ("tfiles", Arg::Str(num(tfiles))),
+                ("files", Arg::Str(lbf_i18n::count(files))),
+                ("tfiles", Arg::Str(lbf_i18n::count(tfiles))),
                 ("rate", Arg::from(format_size(self.speed.2 as u64))),
             ],
         );
-        if self.speed.2 > 1.0 && total > done {
+        if self.speed.2 > 1.0 && total > done && !paused {
             let secs = ((total - done) as f64 / self.speed.2) as u64;
-            s = format!("{s} · {}", tr_args("eta", &[("time", Arg::Str(num(format!("{}:{:02}", secs / 60, secs % 60))))]));
+            s = format!("{s} · {}", tr_args("eta", &[("time", Arg::Str(num(clock(secs))))]));
         }
         ui.speed.set_text(&s);
         let r = self.jobs.iter().position(|j| j.state == State::Running).unwrap_or(0) as i32;
@@ -457,12 +584,16 @@ impl Handler for App {
         let jobs = ListView::create(w, ID_JOBS);
         jobs.set_columns(&[
             (tr("col-op"), w.s(80), Align::Start),
-            (tr("col-what"), w.s(200), Align::Start),
-            (tr("col-dest"), w.s(260), Align::Start),
-            (tr("col-status"), w.s(220), Align::Start),
+            (tr("col-what"), w.s(180), Align::Start),
+            (tr("col-dest"), w.s(190), Align::Start),
+            (tr("col-status"), w.s(300), Align::Start),
         ]);
         let errors = ListView::create(w, ID_ERRORS);
-        errors.set_columns(&[(tr("col-error-file"), w.s(420), Align::Start), (tr("col-error"), w.s(340), Align::Start)]);
+        errors.set_columns(&[
+            (tr("col-error-file"), w.s(200), Align::Start),
+            (tr("col-error"), w.s(360), Align::Start),
+            (tr("col-folder"), w.s(200), Align::Start),
+        ]);
         let current = Ctl::label(w, ID_CURRENT, "");
         let speed = Ctl::label(w, ID_SPEED, "");
         speed.set_color(Some(TextColor::Muted));
@@ -563,30 +694,43 @@ impl Handler for App {
                 }
             }
             ID_PAUSE => {
-                if let Some(j) = self.jobs.iter().find(|j| j.state == State::Running) {
-                    let paused = j.progress.paused.load(Ordering::Relaxed) == 1;
-                    j.progress.set_paused(!paused);
-                } else if let Some(i) = self.ui().jobs.selected().first().map(|i| *i as usize)
-                    && self.jobs.get(i).is_some_and(|j| j.state == State::Interrupted)
-                {
-                    self.jobs[i].state = State::Queued;
-                    self.pump(w);
+                if let Some(i) = self.button_job() {
+                    match self.jobs[i].state {
+                        State::Running => {
+                            let p = &self.jobs[i].progress;
+                            p.set_paused(p.paused.load(Ordering::Relaxed) == 0);
+                            self.speed = (Instant::now(), p.done_bytes.load(Ordering::Relaxed) / self.jobs[i].spec.weight(), 0.0);
+                        }
+                        State::Interrupted | State::Done => {
+                            self.jobs[i].state = State::Queued;
+                            self.jobs[i].report = None;
+                            self.pump(w);
+                        }
+                        State::Queued => {}
+                    }
                 }
                 self.refresh(w);
             }
             ID_CANCEL => {
-                if let Some(j) = self.jobs.iter().find(|j| j.state == State::Running) {
-                    j.progress.cancel.store(true, Ordering::Relaxed);
-                    j.progress.set_paused(false);
-                } else if let Some(i) = self.ui().jobs.selected().first().map(|i| *i as usize)
-                    && self.jobs.get(i).is_some_and(|j| matches!(j.state, State::Queued | State::Interrupted))
-                {
-                    let id = self.jobs.remove(i).id;
-                    self.remove_journal(id);
+                if let Some(i) = self.button_job() {
+                    match self.jobs[i].state {
+                        State::Running => {
+                            self.jobs[i].progress.cancel.store(true, Ordering::Relaxed);
+                            self.jobs[i].progress.set_paused(false);
+                        }
+                        State::Queued | State::Interrupted => {
+                            let id = self.jobs.remove(i).id;
+                            self.forget(id);
+                        }
+                        State::Done => {}
+                    }
                 }
                 self.refresh(w);
             }
             ID_CLEAR => {
+                for j in self.jobs.iter().filter(|j| j.state == State::Done) {
+                    self.forget(j.id);
+                }
                 self.jobs.retain(|j| j.state != State::Done);
                 self.refresh(w);
             }
@@ -595,23 +739,14 @@ impl Handler for App {
         }
     }
 
-    fn on_notify(&mut self, w: Win, nm: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
+    fn on_notify(&mut self, _w: Win, nm: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
         let ui = self.ui.as_ref()?;
         match (nm.idFrom as u16, nm.code) {
             (ID_JOBS, NM_CUSTOMDRAW) => Some(ui.jobs.custom_draw(lparam, None)),
             (ID_ERRORS, NM_CUSTOMDRAW) => Some(ui.errors.custom_draw(lparam, None)),
             (ID_JOBS, LVN_ITEMCHANGED) => {
                 self.refresh_errors();
-                let resumable = self.selected_job().is_some_and(|j| j.state == State::Interrupted);
-                let running = self.jobs.iter().any(|j| j.state == State::Running);
-                if !running {
-                    let ui = self.ui();
-                    ui.pause.set_text(&tr("resume"));
-                    ui.pause.enable(resumable);
-                    ui.cancel.set_text(&tr(if resumable { "discard" } else { "cancel-job" }));
-                    ui.cancel.enable(self.selected_job().is_some_and(|j| matches!(j.state, State::Queued | State::Interrupted)));
-                }
-                let _ = w;
+                self.update_buttons();
                 None
             }
             _ => None,
@@ -631,14 +766,10 @@ impl Handler for App {
         if msg == MSG_DONE {
             // SAFETY: MSG_DONE is only posted with (u64, Report).
             let (id, report) = unsafe { lbf_ui::post::take::<(u64, Report)>(lparam) };
-            let cancelled = report.cancelled;
             if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
                 j.state = State::Done;
                 j.report = Some(report);
             }
-            // Finished or cancelled by the user: nothing left to resume.
-            let _ = cancelled;
-            self.remove_journal(id);
             self.pump(w);
             self.refresh(w);
             if !self.jobs.iter().any(|j| j.state == State::Running) {
@@ -667,6 +798,14 @@ impl Handler for App {
         for j in &self.jobs {
             j.progress.cancel.store(true, Ordering::Relaxed);
             j.progress.set_paused(false);
+        }
+        // Give the worker a moment to remove the file it was writing. What is running now can be resumed next time.
+        let until = Instant::now() + Duration::from_secs(3);
+        while self.busy.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for j in self.jobs.iter().filter(|j| j.state == State::Done) {
+            self.forget(j.id);
         }
         true
     }

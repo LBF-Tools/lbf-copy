@@ -21,9 +21,8 @@ lbf-win = { workspace = true }
 lbf-core = { workspace = true }
 lbf-i18n = { workspace = true }
 lbf-ui = { workspace = true }
-lbf-digest = { workspace = true }
 serde = { workspace = true }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Ole", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Ole", "Win32_UI_Controls", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 lbf-build = { workspace = true }

@@ -14,7 +14,6 @@ homepage = "https://github.com/LBF-Tools"
 [workspace.dependencies]
 lbf-win = "0.1"
 lbf-core = "0.1"
-lbf-digest = "0.1"
 lbf-i18n = "0.1"
 lbf-ui = "0.1"
 lbf-build = "0.1"
@@ -26,7 +25,6 @@ serde = { version = "1", features = ["derive"] }
 [patch.crates-io]
 lbf-win = { path = "../lbf-sdk/crates/lbf-win" }
 lbf-core = { path = "../lbf-sdk/crates/lbf-core" }
-lbf-digest = { path = "../lbf-sdk/crates/lbf-digest" }
 lbf-i18n = { path = "../lbf-sdk/crates/lbf-i18n" }
 lbf-ui = { path = "../lbf-sdk/crates/lbf-ui" }
 lbf-build = { path = "../lbf-sdk/crates/lbf-build" }
