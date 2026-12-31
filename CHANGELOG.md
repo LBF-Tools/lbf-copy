@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-31
 
 - Engine: CopyFileEx (+ unbuffered for files >= 256 MB) into `.lbfpartial`, verification byte by byte, atomic rename into place; verified-then-delete moves; same-volume rename moves; long paths; conflict rules (skip/overwrite/keep both/newer/different).
 - Crash-safe per-job journal and exact resume; pause/resume/cancel; speed/ETA; problem list.
