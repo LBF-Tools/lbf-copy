@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — unreleased
+
+- Settings and the notes for resuming a job survive a power cut; a damaged settings file is kept as `….toml.broken`, and one that
+  another program holds at the start is no longer replaced by the standard settings.
+- The selected line can be seen in the dark theme while the keyboard is somewhere else.
+
 ## 0.1.0 — 2026-12-31
 
 - Engine: CopyFileEx (+ unbuffered for files >= 256 MB) into `.lbfpartial`, verification byte by byte, atomic rename into place; verified-then-delete moves; same-volume rename moves; long paths; conflict rules (skip/overwrite/keep both/newer/different).
