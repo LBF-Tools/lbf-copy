@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — unreleased
+## 0.1.1 — 2027-01-01
 
 - Settings and the notes for resuming a job survive a power cut; a damaged settings file is kept as `….toml.broken`, and one that
   another program holds at the start is no longer replaced by the standard settings.
